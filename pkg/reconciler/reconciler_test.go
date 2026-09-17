@@ -165,6 +165,18 @@ func TestServiceConfigHash_DifferentFields(t *testing.T) {
 		t.Error("different network should produce different hash")
 	}
 
+	// Different secrets
+	svc = &types.Service{Name: "web", Image: "alpine", Secrets: []types.SecretRef{{Name: "DB", SecretRef: "db-pass"}}}
+	if serviceConfigHash(svc) == baseHash {
+		t.Error("different secrets should produce different hash")
+	}
+
+	// Different depends_on
+	svc = &types.Service{Name: "web", Image: "alpine", DependsOn: []string{"db"}}
+	if serviceConfigHash(svc) == baseHash {
+		t.Error("different depends_on should produce different hash")
+	}
+
 	// Name change should NOT affect hash (name is identity, not config)
 	svc = &types.Service{Name: "different-name", Image: "alpine"}
 	if serviceConfigHash(svc) != baseHash {

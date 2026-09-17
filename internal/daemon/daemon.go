@@ -104,6 +104,9 @@ func NewDaemon(
 
 // Run starts the reconciliation loop and status API. Blocks until cancelled.
 func (d *Daemon) Run(ctx context.Context) error {
+	if d.syncInterval <= 0 {
+		return fmt.Errorf("invalid sync interval %v: must be positive", d.syncInterval)
+	}
 	ticker := time.NewTicker(d.syncInterval)
 	defer ticker.Stop()
 
@@ -281,7 +284,16 @@ func (d *Daemon) reconcile(ctx context.Context) error {
 		if d.maxFailures > 0 && d.consecutiveFailures >= d.maxFailures {
 			log.Printf("Rolling back to Last Known Good manifest: %s", d.lkgPath)
 			if lkg, lkgErr := d.configManager.LoadStack(d.lkgPath); lkgErr == nil {
-				if rollbackErr := d.reconciler.ReconcileStack(reconCtx, lkg); rollbackErr != nil {
+				// The desired-state pass may have exhausted reconCtx (that is the
+				// canonical rollback trigger), so give the rollback its own budget.
+				rollbackTimeout := 2 * d.syncInterval
+				if rollbackTimeout < time.Minute {
+					rollbackTimeout = time.Minute
+				}
+				rollbackCtx, rollbackCancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+				rollbackErr := d.reconciler.ReconcileStack(rollbackCtx, lkg)
+				rollbackCancel()
+				if rollbackErr != nil {
 					log.Printf("LKG rollback also failed: %v", rollbackErr)
 					d.status.LKGHealthy = false
 					d.status.LKGError = rollbackErr.Error()

@@ -6,6 +6,21 @@ import (
 	"testing"
 )
 
+func TestSafeName(t *testing.T) {
+	valid := []string{"db-password", "API_KEY", "a.b.c", "x_1-2"}
+	for _, n := range valid {
+		if !safeName(n) {
+			t.Errorf("safeName(%q) = false, want true", n)
+		}
+	}
+	invalid := []string{"", ".", "..", "../etc/passwd", "a/b", "a b", "a\nb", "/abs"}
+	for _, n := range invalid {
+		if safeName(n) {
+			t.Errorf("safeName(%q) = true, want false", n)
+		}
+	}
+}
+
 func TestResolve(t *testing.T) {
 	dir := t.TempDir()
 

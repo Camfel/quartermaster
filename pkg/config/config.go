@@ -182,7 +182,9 @@ var validVolumeTypes = map[string]bool{
 var validHealthCheckTypes = map[string]bool{
 	"http": true,
 	"tcp":  true,
-	"exec": true,
+	// "exec" is intentionally unsupported: pkg/health does not implement exec
+	// probes, and accepting them here caused containers to be treated as
+	// unhealthy and destroyed on every health tick. Re-add once implemented.
 }
 
 // imageRegex validates common container image reference formats.
@@ -297,7 +299,7 @@ func (cm *ConfigManager) validate(stack *types.Stack) error {
 		if svc.HealthCheck != nil {
 			hc := svc.HealthCheck
 			if !validHealthCheckTypes[hc.Type] {
-				return fmt.Errorf("service %q: invalid healthcheck type %q (must be one of: http, tcp, exec)", svc.Name, hc.Type)
+				return fmt.Errorf("service %q: invalid healthcheck type %q (must be one of: http, tcp)", svc.Name, hc.Type)
 			}
 			if hc.Interval == "" {
 				return fmt.Errorf("service %q: healthcheck interval is required", svc.Name)

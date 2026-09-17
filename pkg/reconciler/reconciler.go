@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -74,6 +75,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, configPath string) error {
 func (r *Reconciler) ReconcileStack(ctx context.Context, stack *types.Stack) error {
 	log.Println("Starting reconciliation pass...")
 
+	var errs []error
+
 	// 1. Fetch Actual State
 	actualContainers, err := r.containerClient.ListContainers(ctx)
 	if err != nil {
@@ -115,6 +118,7 @@ func (r *Reconciler) ReconcileStack(ctx context.Context, stack *types.Stack) err
 			log.Printf("Service %s has a dead task (pid=%d). Recreating...", svc.Name, actual.PID)
 			if err := r.runDeleteFlow(ctx, actual.ID, svc.Name); err != nil {
 				log.Printf("Error cleaning up dead container %s: %v", svc.Name, err)
+				errs = append(errs, fmt.Errorf("cleanup dead %s: %w", svc.Name, err))
 			}
 			exists = false
 		}
@@ -132,6 +136,7 @@ func (r *Reconciler) ReconcileStack(ctx context.Context, stack *types.Stack) err
 			log.Printf("Service %s is missing. Creating...", svc.Name)
 			if _, err := r.runCreateFlow(ctx, svc, runningBridgeIPs, desiredMap); err != nil {
 				log.Printf("Error creating service %s: %v", svc.Name, err)
+				errs = append(errs, fmt.Errorf("create %s: %w", svc.Name, err))
 				continue
 			}
 			profile := network.NormaliseProfile(svc.Network)
@@ -142,7 +147,7 @@ func (r *Reconciler) ReconcileStack(ctx context.Context, stack *types.Stack) err
 				}
 			}
 		} else {
-			needsUpdate := actual.ConfigHash != "" && svc.ConfigHash != "" && actual.ConfigHash != svc.ConfigHash
+			needsUpdate := actual.ConfigHash != svc.ConfigHash
 
 			// Step 4: if the VPN gateway IP changed, live-update routes and DNS
 			// instead of recreating containers.  The fwmark routing (Step 3)
@@ -181,6 +186,7 @@ func (r *Reconciler) ReconcileStack(ctx context.Context, stack *types.Stack) err
 					svc.Name, actual.ConfigHash[:12], svc.ConfigHash[:12])
 				if err := r.runUpdateFlow(ctx, actual.ID, svc); err != nil {
 					log.Printf("Error updating service %s: %v", svc.Name, err)
+					errs = append(errs, fmt.Errorf("update %s: %w", svc.Name, err))
 				}
 			} else {
 				log.Printf("Service %s is already running (no changes detected).", svc.Name)
@@ -202,6 +208,7 @@ func (r *Reconciler) ReconcileStack(ctx context.Context, stack *types.Stack) err
 			log.Printf("Service %s is no longer in manifest. Removing...", name)
 			if err := r.runDeleteFlow(ctx, actual.ID, name); err != nil {
 				log.Printf("Error removing service %s: %v", name, err)
+				errs = append(errs, fmt.Errorf("remove %s: %w", name, err))
 				continue
 			}
 		}
@@ -212,6 +219,9 @@ func (r *Reconciler) ReconcileStack(ctx context.Context, stack *types.Stack) err
 	// Regenerate ingress config after updates so IPs reflect current state.
 	r.regenerateIngress(desiredMap)
 
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
 	return nil
 }
 
@@ -398,6 +408,11 @@ func (r *Reconciler) waitForHealthy(ctx context.Context, containerID string, svc
 // image.  If the service has RollingUpdate enabled the replacement is created
 // before the old container is stopped.
 func (r *Reconciler) RestartService(ctx context.Context, svc types.Service, oldContainerID string) error {
+	// RestartService is called with a service loaded from the manifest, where
+	// ConfigHash is not set (it is `yaml:"-"`). Recompute it so the recreated
+	// container carries a real config-hash label; otherwise future manifest
+	// changes for this service would never be detected as an update.
+	svc.ConfigHash = serviceConfigHash(&svc)
 	if svc.RollingUpdate {
 		return r.runRollingUpdateFlow(ctx, oldContainerID, svc)
 	}
@@ -413,16 +428,19 @@ func (r *Reconciler) RestartService(ctx context.Context, svc types.Service, oldC
 // serviceConfigHash computes a SHA256 hash of the service's mutable configuration fields.
 func serviceConfigHash(svc *types.Service) string {
 	payload := struct {
-		Image         string
-		Env           []types.EnvVar
-		Ports         []types.Port
-		Volumes       []types.Volume
-		User          string
-		Network       string
-		Command       []string
-		RestartPolicy string
-		GPU           string
-		Ingress       string
+		Image          string
+		Env            []types.EnvVar
+		Ports          []types.Port
+		Volumes        []types.Volume
+		User           string
+		Network        string
+		Command        []string
+		RestartPolicy  string
+		GPU            string
+		DependsOn      []string
+		Secrets        []types.SecretRef
+		Ingress        string
+		IngressAuth    bool
 	}{
 		Image:         svc.Image,
 		Env:           svc.Env,
@@ -432,12 +450,15 @@ func serviceConfigHash(svc *types.Service) string {
 		Network:       svc.Network,
 		Command:       svc.Command,
 		RestartPolicy: svc.RestartPolicy,
+		DependsOn:     svc.DependsOn,
+		Secrets:       svc.Secrets,
 	}
 	if svc.Resources != nil && svc.Resources.GPU != nil {
 		payload.GPU = svc.Resources.GPU.Type
 	}
 	if svc.Ingress != nil {
 		payload.Ingress = fmt.Sprintf("%s:%d", svc.Ingress.Host, svc.Ingress.Port)
+		payload.IngressAuth = svc.Ingress.Auth
 	}
 
 	data, _ := json.Marshal(payload)

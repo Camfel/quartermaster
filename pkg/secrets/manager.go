@@ -122,6 +122,10 @@ func (m *Manager) PrepareMountDir(refs []SecretRef) (string, func(), error) {
 	}
 
 	for name, content := range secrets {
+		if !safeName(name) {
+			cleanup()
+			return "", nil, fmt.Errorf("unsafe secret name %q", name)
+		}
 		path := filepath.Join(dir, name)
 		if err := os.WriteFile(path, content, 0400); err != nil {
 			cleanup()
@@ -130,6 +134,24 @@ func (m *Manager) PrepareMountDir(refs []SecretRef) (string, func(), error) {
 	}
 
 	return dir, cleanup, nil
+}
+
+// safeName reports whether name is a safe single path element for a secret
+// file: a non-empty basename of letters, digits, '.', '_' and '-'. This blocks
+// path traversal when secret names/keys are materialised into a mount dir.
+func safeName(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '.', r == '_', r == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // SecretRef is a local type alias matching the design in pkg/types.
@@ -142,6 +164,9 @@ type SecretRef struct {
 // CreateEncrypted encrypts a secret value and stores it in the secrets directory.
 // The secret is encrypted with the manager's master key.
 func (m *Manager) CreateEncrypted(name string, value []byte) error {
+	if !safeName(name) {
+		return fmt.Errorf("unsafe secret name %q", name)
+	}
 	if len(m.masterKey) != KeySize {
 		return fmt.Errorf("cannot create encrypted secret: master key not configured")
 	}

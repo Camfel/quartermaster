@@ -198,6 +198,46 @@ type ContainerdClient struct {
 	// mountCleanups tracks tmp directories created for secret mounts.
 	// Keyed by container ID, called on DeleteContainer.
 	mountCleanups map[string]func()
+
+	// mountMu guards mountCleanups. CreateContainer runs on the reconcile
+	// goroutine while DeleteContainer is also reachable from status-API
+	// goroutines, so access must be synchronized.
+	mountMu sync.Mutex
+}
+
+// setMountCleanup registers a cleanup function for a container's mounts.
+func (c *ContainerdClient) setMountCleanup(containerID string, fn func()) {
+	c.mountMu.Lock()
+	defer c.mountMu.Unlock()
+	c.mountCleanups[containerID] = fn
+}
+
+// takeMountCleanup removes and returns the cleanup registered for a container.
+func (c *ContainerdClient) takeMountCleanup(containerID string) (func(), bool) {
+	c.mountMu.Lock()
+	defer c.mountMu.Unlock()
+	fn, ok := c.mountCleanups[containerID]
+	if ok {
+		delete(c.mountCleanups, containerID)
+	}
+	return fn, ok
+}
+
+// safeMountName reports whether name is safe to use as a single path element
+// when materialising secrets/ConfigMap keys into a mount directory.
+func safeMountName(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '.', r == '_', r == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // NewContainerdClient initializes a new connection to the containerd socket.
@@ -562,7 +602,7 @@ func (c *ContainerdClient) CreateContainer(ctx context.Context, svc types.Servic
 			if env.ValueFrom.SecretRef != "" && c.secrets != nil {
 				sd, err := c.secrets.Resolve(env.Name, env.ValueFrom.SecretRef)
 				if err == nil {
-					envVars = append(envVars, fmt.Sprintf("%s=%s", env.Name, sd))
+					envVars = append(envVars, fmt.Sprintf("%s=%s", env.Name, string(sd.Content)))
 					resolved = true
 					log.Printf("Injected secret %s → env %s for container %s", env.ValueFrom.SecretRef, env.Name, svc.Name)
 				} else {
@@ -778,14 +818,14 @@ func (c *ContainerdClient) CreateContainer(ctx context.Context, svc types.Servic
 
 	// Store secret and configmap mount cleanups for when the container is deleted.
 	if secretCleanup != nil || len(configMapCleanups) > 0 {
-		c.mountCleanups[container.ID()] = func() {
+		c.setMountCleanup(container.ID(), func() {
 			if secretCleanup != nil {
 				secretCleanup()
 			}
 			for _, cleanup := range configMapCleanups {
 				cleanup()
 			}
-		}
+		})
 	}
 
 	return container.ID(), nil
@@ -827,6 +867,10 @@ func (c *ContainerdClient) prepareConfigMapMount(vol types.Volume) (string, func
 	cleanup := func() { os.RemoveAll(dir) }
 
 	for key, value := range data {
+		if !safeMountName(key) {
+			cleanup()
+			return "", nil, fmt.Errorf("configmap %q: unsafe key %q", vol.ConfigMap.Name, key)
+		}
 		if err := os.WriteFile(filepath.Join(dir, key), []byte(value), 0444); err != nil {
 			cleanup()
 			return "", nil, fmt.Errorf("failed to write configmap key %q: %w", key, err)
@@ -1102,9 +1146,8 @@ func (c *ContainerdClient) DeleteContainer(ctx context.Context, containerID stri
 	c.logs.remove(containerID)
 
 	// Clean up any secret/ConfigMap tmp directories.
-	if cleanup, ok := c.mountCleanups[containerID]; ok {
+	if cleanup, ok := c.takeMountCleanup(containerID); ok {
 		cleanup()
-		delete(c.mountCleanups, containerID)
 	}
 
 	ctx = c.withNamespace(ctx)

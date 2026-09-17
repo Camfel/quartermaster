@@ -301,6 +301,21 @@ func TestValidate_InvalidRestartPolicy(t *testing.T) {
 	}
 }
 
+func TestValidate_ExecHealthcheckRejected(t *testing.T) {
+	cm := NewConfigManager()
+	stack := &types.Stack{
+		Version:  "1",
+		Kind:     "Stack",
+		Metadata: types.Metadata{Name: "test"},
+		Spec: types.StackSpec{Services: []types.Service{
+			{Name: "svc", Image: "alpine", HealthCheck: &types.HealthCheck{Type: "exec", Interval: "30s"}},
+		}},
+	}
+	if err := cm.SaveStack(t.TempDir()+"/exec.yaml", stack); err == nil {
+		t.Fatal("expected error for unsupported exec healthcheck")
+	}
+}
+
 func TestValidate_PortCollision(t *testing.T) {
 	cm := NewConfigManager()
 	stack := &types.Stack{

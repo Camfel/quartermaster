@@ -54,6 +54,9 @@ func main() {
 			syncInterval = d
 		}
 	}
+	if syncInterval <= 0 {
+		log.Fatalf("Invalid sync interval %v: must be positive", syncInterval)
+	}
 
 	// ── 2. Initialise components ─────────────────────────────────────
 	cm := config.NewConfigManager()

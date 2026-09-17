@@ -113,7 +113,7 @@ func (b *BridgeManager) Setup() error {
 	}
 
 	// ── 6. Start DNS forwarder on the bridge gateway ─────────────
-	b.dns = NewDNSForwarder(b.ips)
+	b.dns = NewDNSForwarder(b.LookupIP)
 	if err := b.dns.Start(); err != nil {
 		log.Printf("Warning: DNS forwarder failed to start: %v", err)
 		b.dns = nil
@@ -383,7 +383,7 @@ func (b *BridgeManager) IPFree() int {
 // StartDNS implements NetManager.
 func (b *BridgeManager) StartDNS() error {
 	if b.dns == nil {
-		b.dns = NewDNSForwarder(b.ips)
+		b.dns = NewDNSForwarder(b.LookupIP)
 	}
 	return b.dns.Start()
 }
