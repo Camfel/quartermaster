@@ -96,6 +96,65 @@ func TestGenerateEmpty(t *testing.T) {
 	}
 }
 
+func TestLetsEncryptAliases(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "ingress-aliases-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	origCaddy := caddyfilePath
+	caddyfilePath = filepath.Join(tmpDir, "Caddyfile")
+	defer func() { caddyfilePath = origCaddy }()
+
+	services := []ServiceEntry{
+		{Name: "jellyfin", IP: net.ParseIP("10.42.0.10"), Ingress: &types.IngressConfig{Host: "media", Port: 8096, Aliases: []string{"jellyfin"}}},
+	}
+
+	if err := generateCaddyfile(services, "example.com", "letsencrypt"); err != nil {
+		t.Fatal(err)
+	}
+	caddyData, _ := os.ReadFile(caddyfilePath)
+	caddy := string(caddyData)
+
+	if !strings.Contains(caddy, "media.example.com, jellyfin.example.com {") {
+		t.Error("aliases should be joined into the site block")
+	}
+}
+
+func TestLetsEncryptAliasDedup(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "ingress-aliasdedup-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	origCaddy := caddyfilePath
+	caddyfilePath = filepath.Join(tmpDir, "Caddyfile")
+	defer func() { caddyfilePath = origCaddy }()
+
+	services := []ServiceEntry{
+		{Name: "jellyfin", IP: net.ParseIP("10.42.0.10"), Ingress: &types.IngressConfig{
+			Host:    "media",
+			Port:    8096,
+			Aliases: []string{"jellyfin", "media", "jellyfin", ""},
+		}},
+	}
+
+	if err := generateCaddyfile(services, "example.com", "letsencrypt"); err != nil {
+		t.Fatal(err)
+	}
+	caddyData, _ := os.ReadFile(caddyfilePath)
+	caddy := string(caddyData)
+
+	if !strings.Contains(caddy, "media.example.com, jellyfin.example.com {") {
+		t.Errorf("expected deduped host+alias site block, got:\n%s", caddy)
+	}
+	if strings.Count(caddy, "media.example.com") != 1 {
+		t.Errorf("self-referential alias must not duplicate the host, got:\n%s", caddy)
+	}
+}
+
 func TestLetsEncryptDomainSuffix(t *testing.T) {
 	tmpDir, err := os.MkdirTemp("", "ingress-le-*")
 	if err != nil {

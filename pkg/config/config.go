@@ -14,6 +14,7 @@ import (
 
 	"quartermaster/pkg/types"
 
+	"github.com/distribution/reference"
 	"gopkg.in/yaml.v3"
 )
 
@@ -132,13 +133,14 @@ func (cm *ConfigManager) ListConfigMapKeys(name string) (map[string]string, erro
 	return cmap.Data, nil
 }
 
-// MergeStacks combines two stacks into one. Services from the second stack
-// are appended to the first.  The first stack's metadata is preserved.
-// Duplicate service names: the first stack wins.
+// MergeStacks combines two stacks into one.  Services from the second stack
+// are appended to the first, and the first stack's metadata is preserved.
+// On a duplicate service name the later (additional) stack wins, so user
+// repos override component defaults (see Settings.StackFiles ordering).
 func (cm *ConfigManager) MergeStacks(base, additional *types.Stack) *types.Stack {
 	// Later stacks win on service name conflicts.  StackFiles() orders
-	// component stacks first and user repos last, so repo overrides must
-	// replace (not be dropped by) component defaults.
+	// component stacks first and user repos last, so repo overrides replace
+	// component defaults rather than being silently dropped.
 	for i := range base.Spec.Services {
 		for _, svc := range additional.Spec.Services {
 			if svc.Name == base.Spec.Services[i].Name {
@@ -183,13 +185,79 @@ var validHealthCheckTypes = map[string]bool{
 	"http": true,
 	"tcp":  true,
 	// "exec" is intentionally unsupported: pkg/health does not implement exec
-	// probes, and accepting them here caused containers to be treated as
-	// unhealthy and destroyed on every health tick. Re-add once implemented.
+	// probes, so accepting it made every probe report the service unhealthy
+	// and drove repeated restarts (and now LKG rollbacks).
 }
 
-// imageRegex validates common container image reference formats.
-// Matches: alpine, alpine:latest, library/alpine, docker.io/library/alpine:latest
-var imageRegex = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9._\-]*(/[a-zA-Z0-9_][a-zA-Z0-9._\-]*)*(:\w[\w.\-]*)?$`)
+// serviceNameRegex restricts service names to a conservative charset.  A name
+// becomes a container name, a netns/veth prefix, a log file name, and is
+// rendered in the dashboard, so spaces and punctuation are both unsafe and a
+// stored-XSS vector.
+var serviceNameRegex = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9_-]{0,61}[a-zA-Z0-9])?$`)
+
+// sensitiveHostDirs are directory trees that must never be bind-mounted into a
+// container: they grant root-equivalent control of the host or expose
+// credentials.
+var sensitiveHostDirs = []string{
+	"/proc",
+	"/sys",
+	"/boot",
+	"/root",
+	"/etc/quartermaster",
+	"/etc/ssh",
+	"/run/containerd",
+	"/var/run/containerd",
+}
+
+// sensitiveHostFiles are individual host files that must never be bind-mounted.
+// Note that /dev itself is on this list, but device nodes such as /dev/dri or
+// /dev/nvidia* are intentionally allowed for GPU workloads.
+var sensitiveHostFiles = map[string]bool{
+	"/dev":         true,
+	"/dev/mem":     true,
+	"/dev/kmem":    true,
+	"/dev/kmsg":    true,
+	"/dev/port":    true,
+	"/etc/shadow":  true,
+	"/etc/sudoers": true,
+}
+
+// containerRuntimeSockets are host sockets that let a container talk to the
+// container runtime directly, which is equivalent to host root.
+var containerRuntimeSockets = map[string]bool{
+	"/run/docker.sock":                    true,
+	"/var/run/docker.sock":                true,
+	"/run/containerd/containerd.sock":     true,
+	"/var/run/containerd/containerd.sock": true,
+	"/run/podman/podman.sock":             true,
+}
+
+// validateHostMountPath rejects bind-mount sources that would break host
+// isolation.  The path is cleaned first so "/var/../etc/shadow" cannot
+// bypass the checks.
+func validateHostMountPath(p string) error {
+	clean := filepath.Clean(p)
+	if clean == "/" {
+		return fmt.Errorf("refusing to bind-mount the host root filesystem")
+	}
+	if containerRuntimeSockets[clean] {
+		return fmt.Errorf("refusing to bind-mount container runtime socket %q", clean)
+	}
+	if sensitiveHostFiles[clean] {
+		return fmt.Errorf("refusing to bind-mount sensitive host path %q", clean)
+	}
+	for _, sensitive := range sensitiveHostDirs {
+		if clean == sensitive || strings.HasPrefix(clean, sensitive+"/") {
+			return fmt.Errorf("refusing to bind-mount sensitive host path %q", clean)
+		}
+	}
+	return nil
+}
+
+// hostTokenRegex validates an ingress host or alias: one or more dot-separated
+// DNS labels, optionally with a single leading "*." wildcard. Bare labels such
+// as "media" are allowed because the ingress domain is appended later.
+var hostTokenRegex = regexp.MustCompile(`^(\*\.)?[a-zA-Z0-9_]([a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?(\.[a-zA-Z0-9_]([a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?)*$`)
 
 // validate performs structural and semantic validation on a Stack.
 func (cm *ConfigManager) validate(stack *types.Stack) error {
@@ -212,13 +280,14 @@ func (cm *ConfigManager) validate(stack *types.Stack) error {
 	for i := range stack.Spec.Services {
 		svc := &stack.Spec.Services[i]
 
-		// Name is required, must be unique, and must not contain path
-		// traversal characters (used in netns paths and log directories).
+		// Name is required and must be unique. Restrict it to a conservative
+		// charset: the name becomes a container name, netns/veth prefix, log
+		// file, and is rendered in the dashboard.
 		if svc.Name == "" {
 			return fmt.Errorf("service at index %d: name is required", i)
 		}
-		if strings.ContainsAny(svc.Name, "/.\\") {
-			return fmt.Errorf("service at index %d: name %q contains invalid characters", i, svc.Name)
+		if !serviceNameRegex.MatchString(svc.Name) {
+			return fmt.Errorf("service at index %d: name %q must match %s", i, svc.Name, serviceNameRegex.String())
 		}
 		if seenNames[svc.Name] {
 			return fmt.Errorf("duplicate service name %q", svc.Name)
@@ -275,6 +344,17 @@ func (cm *ConfigManager) validate(stack *types.Stack) error {
 			}
 			if !validVolumeTypes[vol.Type] {
 				return fmt.Errorf("service %q: invalid volume type %q (must be one of: bind, volume, tmpfs, configmap)", svc.Name, vol.Type)
+			}
+			// Bind mounts are attached read-write (see pkg/cri). Require an
+			// absolute path and refuse host paths that grant the container
+			// root-equivalent control or expose credentials.
+			if vol.Type == "bind" || vol.Type == "" {
+				if !filepath.IsAbs(vol.Source) {
+					return fmt.Errorf("service %q: volume source %q must be an absolute path", svc.Name, vol.Source)
+				}
+				if err := validateHostMountPath(vol.Source); err != nil {
+					return fmt.Errorf("service %q: %w", svc.Name, err)
+				}
 			}
 		}
 
@@ -342,6 +422,14 @@ func (cm *ConfigManager) validate(stack *types.Stack) error {
 			if svc.Ingress.Host == "" {
 				return fmt.Errorf("service %q: ingress host is required", svc.Name)
 			}
+			if !hostTokenRegex.MatchString(svc.Ingress.Host) {
+				return fmt.Errorf("service %q: invalid ingress host %q", svc.Name, svc.Ingress.Host)
+			}
+			for _, alias := range svc.Ingress.Aliases {
+				if !hostTokenRegex.MatchString(alias) {
+					return fmt.Errorf("service %q: invalid ingress alias %q", svc.Name, alias)
+				}
+			}
 			if svc.Ingress.Port <= 0 {
 				return fmt.Errorf("service %q: ingress port is required", svc.Name)
 			}
@@ -367,15 +455,11 @@ func (cm *ConfigManager) validate(stack *types.Stack) error {
 }
 
 // validateImage checks that a container image reference is syntactically valid.
+// It uses the same parser as the container runtime, so registry hosts with a
+// port (e.g. localhost:5000/app:tag) and digest references are accepted.
 func validateImage(image string) error {
-	if !imageRegex.MatchString(image) {
-		return fmt.Errorf("does not match valid image reference format")
-	}
-	if strings.Contains(image, " ") {
-		return fmt.Errorf("image reference contains spaces")
-	}
-	if strings.Count(image, ":") > 1 {
-		return fmt.Errorf("image reference contains multiple colons")
+	if _, err := reference.ParseNormalizedNamed(image); err != nil {
+		return fmt.Errorf("invalid image reference: %w", err)
 	}
 	return nil
 }

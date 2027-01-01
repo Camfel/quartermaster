@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +44,12 @@ type Daemon struct {
 	lkgPath             string
 	consecutiveFailures int
 	maxFailures         int
+	healthInterval      time.Duration
+
+	// healthFailures counts consecutive failed health probes per service,
+	// used to escalate to an LKG rollback.  Only touched from the daemon
+	// event loop.
+	healthFailures map[string]int
 
 	status *Status
 
@@ -70,6 +75,7 @@ func NewDaemon(
 	lkgPath string,
 	syncInterval time.Duration,
 	maxFailures int,
+	healthInterval time.Duration,
 	watchers []*git.Watcher,
 	m *metrics.Metrics,
 	metricsAddr string,
@@ -86,6 +92,7 @@ func NewDaemon(
 		lkgPath:              lkgPath,
 		syncInterval:         syncInterval,
 		maxFailures:          maxFailures,
+		healthInterval:       healthInterval,
 		healthChecker:        health.NewChecker(),
 		watchers:             watchers,
 		metrics:              m,
@@ -99,6 +106,7 @@ func NewDaemon(
 			StartedAt:  time.Now(),
 			LKGHealthy: true, // assume healthy until proven otherwise
 		},
+		healthFailures: make(map[string]int),
 	}
 }
 
@@ -110,13 +118,20 @@ func (d *Daemon) Run(ctx context.Context) error {
 	ticker := time.NewTicker(d.syncInterval)
 	defer ticker.Stop()
 
-	healthTicker := time.NewTicker(30 * time.Second)
+	healthInterval := d.healthInterval
+	if healthInterval <= 0 {
+		healthInterval = 30 * time.Second
+	}
+	healthTicker := time.NewTicker(healthInterval)
 	defer healthTicker.Stop()
 
 	scheduleTicker := time.NewTicker(60 * time.Second)
 	defer scheduleTicker.Stop()
 
-	log.Printf("Daemon loop started. Sync interval: %v, Health interval: 30s, Schedule check: 60s", d.syncInterval)
+	log.Printf("Daemon loop started. Sync interval: %v, Health interval: %v, Schedule check: 60s", d.syncInterval, healthInterval)
+
+	// Status starts out assuming a healthy LKG; keep the gauge in sync.
+	d.setLKGHealthyMetric(true)
 
 	// ── Start git watchers ─────────────────────────────────────────
 	for _, w := range d.watchers {
@@ -187,12 +202,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 
 	serviceLookup := func(name string) *types.Service {
-		if d.status.currentStack == nil {
+		stack := d.status.stack()
+		if stack == nil {
 			return nil
 		}
-		for i := range d.status.currentStack.Spec.Services {
-			if d.status.currentStack.Spec.Services[i].Name == name {
-				return &d.status.currentStack.Spec.Services[i]
+		for i := range stack.Spec.Services {
+			if stack.Spec.Services[i].Name == name {
+				return &stack.Spec.Services[i]
 			}
 		}
 		return nil
@@ -280,33 +296,12 @@ func (d *Daemon) reconcile(ctx context.Context) error {
 		d.consecutiveFailures++
 		log.Printf("Reconciliation failed (%d consecutive): %v", d.consecutiveFailures, err)
 
-		// Roll back to LKG after N consecutive failures.
+		// Roll back to LKG after N consecutive failures.  Pass the daemon
+		// context (not reconCtx) so the rollback gets a fresh timeout but
+		// still aborts on shutdown.
 		if d.maxFailures > 0 && d.consecutiveFailures >= d.maxFailures {
-			log.Printf("Rolling back to Last Known Good manifest: %s", d.lkgPath)
-			if lkg, lkgErr := d.configManager.LoadStack(d.lkgPath); lkgErr == nil {
-				// The desired-state pass may have exhausted reconCtx (that is the
-				// canonical rollback trigger), so give the rollback its own budget.
-				rollbackTimeout := 2 * d.syncInterval
-				if rollbackTimeout < time.Minute {
-					rollbackTimeout = time.Minute
-				}
-				rollbackCtx, rollbackCancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
-				rollbackErr := d.reconciler.ReconcileStack(rollbackCtx, lkg)
-				rollbackCancel()
-				if rollbackErr != nil {
-					log.Printf("LKG rollback also failed: %v", rollbackErr)
-					d.status.LKGHealthy = false
-					d.status.LKGError = rollbackErr.Error()
-				} else {
-					log.Println("LKG rollback successful.")
-					d.consecutiveFailures = 0
-					d.status.LKGHealthy = true
-					d.status.LKGError = ""
-				}
-			} else {
-				log.Printf("Cannot roll back — LKG manifest %s is invalid: %v", d.lkgPath, lkgErr)
-				d.status.LKGHealthy = false
-				d.status.LKGError = lkgErr.Error()
+			if d.rollbackToLKG(ctx) {
+				d.consecutiveFailures = 0
 			}
 		}
 		recordReconcile(d.status, err)
@@ -321,17 +316,15 @@ func (d *Daemon) reconcile(ctx context.Context) error {
 	if err := d.configManager.SaveStack(d.lkgPath, stack); err != nil {
 		log.Printf("Warning: failed to save LKG: %v", err)
 	}
-	d.status.LKGHealthy = true
-	d.status.LKGError = ""
-	if d.metrics != nil {
-		d.metrics.SetLKGHealthy(true)
-	}
+	d.status.setLKG(true, "")
+	d.setLKGHealthyMetric(true)
 
 	recordReconcile(d.status, nil)
 
 	containers, listErr := d.containerClient.ListContainers(ctx)
 	if listErr == nil {
 		recordContainers(d.status, containers, stack)
+		d.updateUnhealthyMetric()
 		if d.metrics != nil {
 			running := 0
 			for _, c := range containers {
@@ -340,11 +333,107 @@ func (d *Daemon) reconcile(ctx context.Context) error {
 				}
 			}
 			d.metrics.SetContainers(len(stack.Spec.Services), running)
+			d.recordContainerStats(ctx, containers, stack)
+			if d.netMgr != nil {
+				d.metrics.SetBridgeIPs(d.netMgr.IPCount(), d.netMgr.IPFree())
+			}
 		}
 	}
 
 	log.Println("Reconciliation complete.")
 	return nil
+}
+
+// recordContainerStats publishes per-container CPU/memory metrics.  Services
+// that are no longer running have their series removed so stale samples do not
+// persist.
+func (d *Daemon) recordContainerStats(ctx context.Context, containers []cri.ContainerInfo, stack *types.Stack) {
+	if d.metrics == nil {
+		return
+	}
+	// Bound the stats RPCs so a wedged containerd cannot stall the event loop.
+	statsCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	infoByName := make(map[string]cri.ContainerInfo, len(containers))
+	for _, c := range containers {
+		infoByName[c.Name] = c
+	}
+	keep := make(map[string]bool, len(stack.Spec.Services))
+	for _, svc := range stack.Spec.Services {
+		keep[svc.Name] = true
+		c, ok := infoByName[svc.Name]
+		if !ok || !c.Running {
+			d.metrics.ResetContainerStats(svc.Name)
+			continue
+		}
+		stats, err := d.containerClient.ContainerStats(statsCtx, c.ID)
+		if err != nil {
+			log.Printf("Warning: container stats for %s: %v", svc.Name, err)
+			continue
+		}
+		d.metrics.RecordContainerStats(svc.Name, stats)
+	}
+	// Drop series for services deleted or renamed in the manifest.
+	d.metrics.ResetContainerStatsNotIn(keep)
+}
+
+// setLKGHealthyMetric mirrors the LKG status into the metrics registry.
+func (d *Daemon) setLKGHealthyMetric(healthy bool) {
+	if d.metrics != nil {
+		d.metrics.SetLKGHealthy(healthy)
+	}
+}
+
+// updateUnhealthyMetric refreshes the unhealthy-container gauge from the
+// latest health snapshots.
+func (d *Daemon) updateUnhealthyMetric() {
+	if d.metrics == nil {
+		return
+	}
+	unhealthy := 0
+	for _, c := range d.status.snapshot().Containers {
+		if c.Healthy != nil && !*c.Healthy {
+			unhealthy++
+		}
+	}
+	d.metrics.SetUnhealthy(unhealthy)
+}
+
+// rollbackToLKG re-applies the Last Known Good manifest.  It runs on its own
+// timeout, independent of the caller's deadline, because the reconcile pass
+// that triggered it may already have exhausted its context.  Shared by the
+// reconcile failure path and the health-check escalation path.
+func (d *Daemon) rollbackToLKG(ctx context.Context) bool {
+	log.Printf("Rolling back to Last Known Good manifest: %s", d.lkgPath)
+
+	timeout := 2 * d.syncInterval
+	if timeout < time.Minute {
+		timeout = time.Minute
+	}
+	// Derive from the daemon context so a shutdown still cancels the
+	// rollback, but give it a fresh deadline so it is not bounded by the
+	// reconcile pass that triggered it.
+	rollbackCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	lkg, err := d.configManager.LoadStack(d.lkgPath)
+	if err != nil {
+		log.Printf("Cannot roll back — LKG manifest %s is invalid: %v", d.lkgPath, err)
+		d.status.setLKG(false, err.Error())
+		d.setLKGHealthyMetric(false)
+		return false
+	}
+	if err := d.reconciler.ReconcileStack(rollbackCtx, lkg); err != nil {
+		log.Printf("LKG rollback also failed: %v", err)
+		d.status.setLKG(false, err.Error())
+		d.setLKGHealthyMetric(false)
+		return false
+	}
+	log.Println("LKG rollback successful.")
+	d.status.setLKG(true, "")
+	d.setLKGHealthyMetric(true)
+	return true
 }
 
 // runHealthChecks probes every service with a configured health check.
@@ -367,6 +456,19 @@ func (d *Daemon) runHealthChecks(ctx context.Context) {
 	for _, c := range containers {
 		idByName[c.Name] = c.ID
 	}
+	defer d.updateUnhealthyMetric()
+
+	// Prune counters for services no longer present in the merged stack so a
+	// removed/re-added service cannot inherit an old failure streak.
+	configured := make(map[string]bool, len(stack.Spec.Services))
+	for _, svc := range stack.Spec.Services {
+		configured[svc.Name] = true
+	}
+	for name := range d.healthFailures {
+		if !configured[name] {
+			delete(d.healthFailures, name)
+		}
+	}
 
 	for _, svc := range stack.Spec.Services {
 		if svc.HealthCheck == nil {
@@ -375,6 +477,9 @@ func (d *Daemon) runHealthChecks(ctx context.Context) {
 
 		containerID, exists := idByName[svc.Name]
 		if !exists {
+			// No running container to probe; clear any previous streak so a
+			// later incarnation does not trip the threshold immediately.
+			delete(d.healthFailures, svc.Name)
 			continue
 		}
 
@@ -389,13 +494,7 @@ func (d *Daemon) runHealthChecks(ctx context.Context) {
 		result := d.healthChecker.RunCheck(svc, bridgeIP)
 
 		// Write result back to status so the GUI shows health state.
-		healthy := result.Healthy
-		for i := range d.status.Containers {
-			if d.status.Containers[i].Name == svc.Name {
-				d.status.Containers[i].Healthy = &healthy
-				break
-			}
-		}
+		d.status.setContainerHealth(svc.Name, result.Healthy)
 
 		if d.metrics != nil {
 			outcome := "pass"
@@ -406,11 +505,27 @@ func (d *Daemon) runHealthChecks(ctx context.Context) {
 		}
 
 		if result.Healthy {
+			delete(d.healthFailures, svc.Name)
 			continue
 		}
 
-		log.Printf("Health check failed for %s (%s): %v — restarting",
-			svc.Name, result.Type, result.Error)
+		d.healthFailures[svc.Name]++
+		failures := d.healthFailures[svc.Name]
+
+		// After max_health_failures consecutive failures, escalate from a
+		// restart to a Last Known Good rollback.  The rollback reconciles the
+		// LKG stack itself, so do not also queue a reconcile for the current
+		// (broken) desired state — that would immediately undo it.
+		if d.maxFailures > 0 && failures >= d.maxFailures {
+			log.Printf("Health check for %s failed %d consecutive times — rolling back to LKG", svc.Name, failures)
+			if d.rollbackToLKG(ctx) {
+				delete(d.healthFailures, svc.Name)
+			}
+			break
+		}
+
+		log.Printf("Health check failed for %s (%s) %d/%d: %v — restarting",
+			svc.Name, result.Type, failures, d.maxFailures, result.Error)
 
 		if err := d.containerClient.StopContainer(ctx, containerID); err != nil {
 			log.Printf("Warning: stop failed for %s: %v", svc.Name, err)
@@ -582,31 +697,46 @@ func (d *Daemon) stackDirs() []string {
 // from components and repos (via StackFiles).  The merged result includes
 // services from every enabled component and user repo.
 func (d *Daemon) loadMergedStack() (*types.Stack, error) {
-	stack, err := d.configManager.LoadStack(d.stackFile)
+	primary, err := d.configManager.LoadStack(d.stackFile)
 	if err != nil {
 		return nil, err
 	}
 
-	settings, sErr := config.LoadSettings(d.settingsPath)
-	if sErr != nil {
-		return stack, nil // settings not available — use primary stack only
+	merged := primary
+	if settings, sErr := config.LoadSettings(d.settingsPath); sErr == nil {
+		// StackFiles() returns component stacks first and user repos last, so
+		// a later merge overrides an earlier one.  Do NOT sort the whole list:
+		// that grouping is the precedence order.  Merge the primary (main user)
+		// stack last so customisations in it always win over component/repo
+		// defaults.
+		var base *types.Stack
+		for _, f := range settings.StackFiles() {
+			if f == d.stackFile {
+				continue // applied last as the primary stack
+			}
+			additional, aErr := d.configManager.LoadStack(f)
+			if aErr != nil {
+				log.Printf("Warning: skipping stack %s: %v", f, aErr)
+				continue
+			}
+			if base == nil {
+				base = additional
+			} else {
+				base = d.configManager.MergeStacks(base, additional)
+			}
+		}
+		if base != nil {
+			merged = d.configManager.MergeStacks(base, primary)
+		}
 	}
 
-	files := settings.StackFiles()
-	sort.Strings(files) // deterministic order regardless of map iteration
-
-	for _, f := range files {
-		if f == d.stackFile {
-			continue // already loaded as primary
-		}
-		additional, aErr := d.configManager.LoadStack(f)
-		if aErr != nil {
-			log.Printf("Warning: skipping stack %s: %v", f, aErr)
-			continue
-		}
-		stack = d.configManager.MergeStacks(stack, additional)
+	// Reject configurations where two namespaced services share an 8-char
+	// network identifier before any namespace is created; otherwise Attach
+	// would tear down the other service's networking.
+	if err := network.ValidateShortNames(merged.Spec.Services); err != nil {
+		return nil, err
 	}
-	return stack, nil
+	return merged, nil
 }
 
 // reload re-reads the settings file and updates the daemon's stack file path.
@@ -616,10 +746,9 @@ func (d *Daemon) reload(ctx context.Context) error {
 		return fmt.Errorf("failed to reload settings: %w", err)
 	}
 
-	files := settings.StackFiles()
-	if len(files) > 0 {
-		d.stackFile = files[0]
-	}
+	// Do not change d.stackFile here: it is the primary user stack (from
+	// --stack/QM_STACK_FILE), not the first entry of StackFiles(), which may be
+	// a component stack.
 	d.reconciler.SetIngressConfig(settings.Ingress.Domain, settings.Ingress.TLS, settings.Ingress.ExcludeServices)
 	log.Printf("Reloaded settings: stack = %s, ingress = %s/%s", d.stackFile, settings.Ingress.Domain, settings.Ingress.TLS)
 	return nil

@@ -33,6 +33,7 @@ import (
 	"github.com/containerd/containerd/oci"
 	"github.com/containerd/containerd/remotes"
 	"github.com/containerd/containerd/remotes/docker"
+	"github.com/containerd/errdefs"
 	gogoproto "github.com/gogo/protobuf/proto"
 	"github.com/opencontainers/runtime-spec/specs-go"
 )
@@ -106,74 +107,122 @@ func (ls *logStore) remove(containerID string) {
 	delete(ls.bufs, containerID)
 }
 
-// ── Persistent log file with rotation ──────────────────────────────────
-
-// rotatingFile writes to a log file, rotating when it exceeds maxBytes.
-// Safe for concurrent use by a single writer (container stdout/stderr).
-type rotatingFile struct {
-	dir      string
+// rotatingLog is a size-bounded writer for one container's persistent log.
+// When the active file would exceed maxBytes it is rotated to <path>.1 and
+// older backups are shifted, keeping at most maxFiles backups.  Safe for
+// concurrent use; the container runtime writes stdout and stderr through it.
+//
+// A log-file failure (full disk, read-only mount, failed rename) is never
+// fatal: Write swallows it and returns success so io.MultiWriter does not
+// abort the runtime's stdout copy goroutine and take the in-memory log buffer
+// down with it.  maxFiles <= 0 keeps no backups (the active file is
+// truncated); maxBytes <= 0 disables rotation.
+type rotatingLog struct {
+	path     string
 	maxBytes int64
 	maxFiles int
-	mu       sync.Mutex
-	file     *os.File
-	written  int64
+
+	mu      sync.Mutex
+	file    *os.File
+	written int64
 }
 
-func newRotatingFile(dir string, maxBytes int64, maxFiles int) (*rotatingFile, error) {
-	if err := os.MkdirAll(dir, 0755); err != nil {
+func newRotatingLog(path string, maxBytes int64, maxFiles int) (*rotatingLog, error) {
+	rl := &rotatingLog{path: path, maxBytes: maxBytes, maxFiles: maxFiles}
+	if err := rl.openLocked(); err != nil {
 		return nil, err
 	}
-	rf := &rotatingFile{dir: dir, maxBytes: maxBytes, maxFiles: maxFiles}
-	if err := rf.open(); err != nil {
-		return nil, err
-	}
-	return rf, nil
+	return rl, nil
 }
 
-func (rf *rotatingFile) open() error {
-	path := filepath.Join(rf.dir, "current.log")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+// openLocked opens (creating if needed) the active log file.  The caller must
+// hold rl.mu (or own the writer exclusively, as newRotatingLog does).
+func (rl *rotatingLog) openLocked() error {
+	if err := os.MkdirAll(filepath.Dir(rl.path), 0750); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(rl.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	fi, _ := f.Stat()
-	rf.file = f
-	rf.written = fi.Size()
+	// Tighten files created by older versions with 0644.
+	_ = f.Chmod(0600)
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return err
+	}
+	rl.file = f
+	rl.written = fi.Size()
 	return nil
 }
 
-func (rf *rotatingFile) Write(p []byte) (int, error) {
-	rf.mu.Lock()
-	defer rf.mu.Unlock()
+func (rl *rotatingLog) Write(p []byte) (int, error) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
 
-	if rf.written+int64(len(p)) > rf.maxBytes && rf.maxBytes > 0 {
-		rf.rotate()
+	if rl.maxBytes > 0 && rl.written+int64(len(p)) > rl.maxBytes {
+		if err := rl.rotateLocked(); err != nil {
+			log.Printf("Warning: log rotation for %s failed: %v", rl.path, err)
+		}
 	}
-	n, err := rf.file.Write(p)
-	rf.written += int64(n)
-	return n, err
+	// rotateLocked may have left us without a file (a failed rotation).
+	if rl.file == nil {
+		if err := rl.openLocked(); err != nil {
+			log.Printf("Warning: cannot reopen log %s: %v", rl.path, err)
+			return len(p), nil
+		}
+	}
+
+	n, err := rl.file.Write(p)
+	rl.written += int64(n)
+	if err != nil {
+		log.Printf("Warning: write to log %s failed: %v", rl.path, err)
+		return len(p), nil
+	}
+	return n, nil
 }
 
-func (rf *rotatingFile) rotate() {
-	rf.file.Close()
-	for i := rf.maxFiles - 1; i >= 1; i-- {
-		old := filepath.Join(rf.dir, fmt.Sprintf("current.%d.log", i))
-		new := filepath.Join(rf.dir, fmt.Sprintf("current.%d.log", i+1))
-		os.Rename(old, new)
+// rotateLocked rotates the active file.  It always leaves rl.file either a
+// valid open handle or nil (never a closed one), so Write can recover.  The
+// caller must hold rl.mu.
+func (rl *rotatingLog) rotateLocked() error {
+	if rl.file != nil {
+		rl.file.Close()
+		rl.file = nil
 	}
-	current := filepath.Join(rf.dir, "current.log")
-	first := filepath.Join(rf.dir, "current.1.log")
-	os.Rename(current, first)
-	rf.open()
+
+	if rl.maxFiles <= 0 {
+		// No backups requested: start over in place.
+		if err := rl.openLocked(); err != nil {
+			return err
+		}
+		if err := rl.file.Truncate(0); err != nil {
+			return err
+		}
+		rl.written = 0
+		return nil
+	}
+
+	// Drop the oldest backup by shifting down: .(n-1) -> .n.
+	for i := rl.maxFiles - 1; i >= 1; i-- {
+		_ = os.Rename(fmt.Sprintf("%s.%d", rl.path, i), fmt.Sprintf("%s.%d", rl.path, i+1))
+	}
+	if err := os.Rename(rl.path, rl.path+".1"); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return rl.openLocked()
 }
 
-func (rf *rotatingFile) Close() error {
-	rf.mu.Lock()
-	defer rf.mu.Unlock()
-	if rf.file != nil {
-		return rf.file.Close()
+func (rl *rotatingLog) Close() error {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if rl.file == nil {
+		return nil
 	}
-	return nil
+	err := rl.file.Close()
+	rl.file = nil
+	return err
 }
 
 // ContainerdClient is the real implementation of ContainerClient using containerd.
@@ -199,11 +248,23 @@ type ContainerdClient struct {
 	// Keyed by container ID, called on DeleteContainer.
 	mountCleanups map[string]func()
 
-	// mountMu guards mountCleanups. CreateContainer runs on the reconcile
+	// mountMu guards mountCleanups.  CreateContainer runs on the reconcile
 	// goroutine while DeleteContainer is also reachable from status-API
 	// goroutines, so access must be synchronized.
 	mountMu sync.Mutex
+
+	// logMu guards logFiles, the per-container persistent log writers that
+	// must be closed when the container is deleted.
+	logMu    sync.Mutex
+	logFiles map[string]io.Closer
 }
+
+// Per-container persistent log rotation.  A single long-running container can
+// emit unbounded output, so the active file is capped and rotated.
+const (
+	defaultLogMaxBytes = 10 << 20 // 10 MiB active file
+	defaultLogMaxFiles = 3        // keep up to 3 rotated backups
+)
 
 // setMountCleanup registers a cleanup function for a container's mounts.
 func (c *ContainerdClient) setMountCleanup(containerID string, fn func()) {
@@ -240,6 +301,27 @@ func safeMountName(name string) bool {
 	return true
 }
 
+// setLogFile records the open persistent log writer for a container, closing
+// any previous handle for the same ID so ownership stays unambiguous.
+func (c *ContainerdClient) setLogFile(containerID string, f io.Closer) {
+	c.logMu.Lock()
+	defer c.logMu.Unlock()
+	if prev, ok := c.logFiles[containerID]; ok {
+		prev.Close()
+	}
+	c.logFiles[containerID] = f
+}
+
+// closeLogFile closes and forgets the persistent log writer for a container.
+func (c *ContainerdClient) closeLogFile(containerID string) {
+	c.logMu.Lock()
+	defer c.logMu.Unlock()
+	if f, ok := c.logFiles[containerID]; ok {
+		f.Close()
+		delete(c.logFiles, containerID)
+	}
+}
+
 // NewContainerdClient initializes a new connection to the containerd socket.
 func NewContainerdClient(socketPath, namespace string) (*ContainerdClient, error) {
 	client, err := containerd.New(socketPath)
@@ -252,6 +334,7 @@ func NewContainerdClient(socketPath, namespace string) (*ContainerdClient, error
 		namespace:     namespace,
 		logs:          newLogStore(),
 		mountCleanups: make(map[string]func()),
+		logFiles:      make(map[string]io.Closer),
 	}, nil
 }
 
@@ -813,6 +896,11 @@ func (c *ContainerdClient) CreateContainer(ctx context.Context, svc types.Servic
 		for _, cleanup := range configMapCleanups {
 			cleanup()
 		}
+		// Attach already created a netns/veth/DNAT for this service; without
+		// a container to own them they would leak.
+		if !useHostNet && c.netMgr != nil {
+			c.netMgr.Detach(svc.Name, netProfile)
+		}
 		return "", fmt.Errorf("failed to create container %s: %w", svc.Name, err)
 	}
 
@@ -891,19 +979,26 @@ func (c *ContainerdClient) StartContainer(ctx context.Context, containerID strin
 
 	rb := c.logs.get(containerID)
 	var logWriter io.Writer = rb
+	var logFile io.Closer
 
-	// Also persist logs to a file so they survive daemon restarts.
+	// Also persist logs to a size-bounded file so they survive daemon restarts
+	// without growing without limit.  0600: output can contain credentials.
 	if c.logDir != "" {
-		if err := os.MkdirAll(c.logDir, 0755); err != nil {
-			log.Printf("Warning: cannot create log dir %s: %v", c.logDir, err)
+		logPath := filepath.Join(c.logDir, containerID+".log")
+		lf, lfErr := newRotatingLog(logPath, defaultLogMaxBytes, defaultLogMaxFiles)
+		if lfErr != nil {
+			log.Printf("Warning: cannot open log file %s: %v", logPath, lfErr)
 		} else {
-			logPath := filepath.Join(c.logDir, containerID+".log")
-			lf, lfErr := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
-			if lfErr != nil {
-				log.Printf("Warning: cannot open log file %s: %v", logPath, lfErr)
-			} else {
-				logWriter = io.MultiWriter(rb, lf)
-			}
+			logFile = lf
+			logWriter = io.MultiWriter(rb, lf)
+		}
+	}
+
+	// Close the log handle on any failure path so it is never leaked.  On
+	// success it is tracked and closed by DeleteContainer.
+	closeLog := func() {
+		if logFile != nil {
+			logFile.Close()
 		}
 	}
 
@@ -930,17 +1025,23 @@ func (c *ContainerdClient) StartContainer(ctx context.Context, containerID strin
 				logWriter,
 			)))
 			if err != nil {
+				closeLog()
 				return fmt.Errorf("failed to create task for container %s (after cleanup): %w", containerID, err)
 			}
 		} else {
+			closeLog()
 			return fmt.Errorf("failed to create task for container %s: %w", containerID, err)
 		}
 	}
 
 	if err := task.Start(ctx); err != nil {
+		closeLog()
 		return fmt.Errorf("failed to start task for container %s: %w", containerID, err)
 	}
 
+	if logFile != nil {
+		c.setLogFile(containerID, logFile)
+	}
 	return nil
 }
 
@@ -1144,6 +1245,10 @@ func (c *ContainerdClient) StopContainer(ctx context.Context, containerID string
 // DeleteContainer removes the container and its resources.
 func (c *ContainerdClient) DeleteContainer(ctx context.Context, containerID string) error {
 	c.logs.remove(containerID)
+	// Close the persistent log handle only after the task has been stopped
+	// (below).  Closing it while the container still runs makes the cio writer
+	// drop the file and close the container's stdout read end mid-shutdown.
+	defer c.closeLogFile(containerID)
 
 	// Clean up any secret/ConfigMap tmp directories.
 	if cleanup, ok := c.takeMountCleanup(containerID); ok {
@@ -1155,6 +1260,11 @@ func (c *ContainerdClient) DeleteContainer(ctx context.Context, containerID stri
 
 	container, err := c.client.LoadContainer(ctx, containerID)
 	if err != nil {
+		// Idempotent: an already-removed container is a successful delete.
+		if errdefs.IsNotFound(err) {
+			log.Printf("Container %s already removed", containerID)
+			return nil
+		}
 		return fmt.Errorf("failed to load container %s: %w", containerID, err)
 	}
 
@@ -1163,6 +1273,9 @@ func (c *ContainerdClient) DeleteContainer(ctx context.Context, containerID stri
 	}
 
 	if err := container.Delete(ctx, containerd.WithSnapshotCleanup); err != nil {
+		if errdefs.IsNotFound(err) {
+			return nil
+		}
 		return fmt.Errorf("failed to delete container %s: %w", containerID, err)
 	}
 

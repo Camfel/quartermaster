@@ -177,9 +177,28 @@ func TestServiceConfigHash_DifferentFields(t *testing.T) {
 		t.Error("different depends_on should produce different hash")
 	}
 
+	// Different ingress aliases (same host/port)
+	svc = &types.Service{Name: "web", Image: "alpine", Ingress: &types.IngressConfig{Host: "web", Port: 80, Aliases: []string{"alt"}}}
+	if serviceConfigHash(svc) == baseHash {
+		t.Error("different ingress aliases should produce different hash")
+	}
+
 	// Name change should NOT affect hash (name is identity, not config)
 	svc = &types.Service{Name: "different-name", Image: "alpine"}
 	if serviceConfigHash(svc) != baseHash {
 		t.Error("different name should NOT change config hash")
+	}
+}
+
+func TestShortHash(t *testing.T) {
+	if got := shortHash(""); got != "" {
+		t.Errorf("empty hash: got %q, want empty", got)
+	}
+	if got := shortHash("abc"); got != "abc" {
+		t.Errorf("short hash: got %q, want abc", got)
+	}
+	long := "0123456789abcdef0123456789abcdef"
+	if got := shortHash(long); got != long[:12] {
+		t.Errorf("long hash: got %q, want %q", got, long[:12])
 	}
 }

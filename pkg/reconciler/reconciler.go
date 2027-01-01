@@ -183,7 +183,7 @@ func (r *Reconciler) ReconcileStack(ctx context.Context, stack *types.Stack) err
 
 			if needsUpdate {
 				log.Printf("Service %s config changed (hash: %s -> %s). Updating...",
-					svc.Name, actual.ConfigHash[:12], svc.ConfigHash[:12])
+					svc.Name, shortHash(actual.ConfigHash), shortHash(svc.ConfigHash))
 				if err := r.runUpdateFlow(ctx, actual.ID, svc); err != nil {
 					log.Printf("Error updating service %s: %v", svc.Name, err)
 					errs = append(errs, fmt.Errorf("update %s: %w", svc.Name, err))
@@ -253,6 +253,15 @@ func (r *Reconciler) runCreateFlow(ctx context.Context, svc types.Service, runni
 
 	// 3. Start Container
 	if err := r.containerClient.StartContainer(ctx, containerID); err != nil {
+		// Roll back the created container and its network resources so a
+		// failed start does not leave orphans behind.  Use a fresh, detached
+		// context so cleanup still runs if the reconcile deadline is already
+		// exhausted.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		if delErr := r.runDeleteFlow(cleanupCtx, containerID, svc.Name); delErr != nil {
+			log.Printf("Warning: cleanup after failed start of %s: %v", svc.Name, delErr)
+		}
+		cancel()
 		return "", fmt.Errorf("start failed: %w", err)
 	}
 
@@ -425,6 +434,16 @@ func (r *Reconciler) RestartService(ctx context.Context, svc types.Service, oldC
 	return err
 }
 
+// shortHash truncates a config hash for logging.  It tolerates short or empty
+// hashes (e.g. containers created before the config-hash label existed or by
+// another tool) instead of panicking on a slice out of range.
+func shortHash(h string) string {
+	if len(h) > 12 {
+		return h[:12]
+	}
+	return h
+}
+
 // serviceConfigHash computes a SHA256 hash of the service's mutable configuration fields.
 func serviceConfigHash(svc *types.Service) string {
 	payload := struct {
@@ -441,6 +460,7 @@ func serviceConfigHash(svc *types.Service) string {
 		Secrets        []types.SecretRef
 		Ingress        string
 		IngressAuth    bool
+		IngressAliases []string
 	}{
 		Image:         svc.Image,
 		Env:           svc.Env,
@@ -459,6 +479,7 @@ func serviceConfigHash(svc *types.Service) string {
 	if svc.Ingress != nil {
 		payload.Ingress = fmt.Sprintf("%s:%d", svc.Ingress.Host, svc.Ingress.Port)
 		payload.IngressAuth = svc.Ingress.Auth
+		payload.IngressAliases = svc.Ingress.Aliases
 	}
 
 	data, _ := json.Marshal(payload)
@@ -500,6 +521,16 @@ func (r *Reconciler) regenerateIngress(desiredMap map[string]types.Service) {
 		return
 	}
 
+	// Resolve Authelia's bridge IP once so protected sites get forward_auth
+	// and the auth.<domain> site block is emitted even though Authelia has
+	// no ingress of its own.
+	authIP := ""
+	if r.netMgr != nil {
+		if ip := r.netMgr.LookupIP("authelia"); ip != nil {
+			authIP = ip.String()
+		}
+	}
+
 	var entries []ingress.ServiceEntry
 	for _, svc := range desiredMap {
 		if svc.Ingress == nil {
@@ -522,10 +553,11 @@ func (r *Reconciler) regenerateIngress(desiredMap map[string]types.Service) {
 			continue // no routeable address
 		}
 		entries = append(entries, ingress.ServiceEntry{
-			Name:    svc.Name,
-			IP:      ip,
-			Ports:   svc.Ports,
-			Ingress: svc.Ingress,
+			Name:       svc.Name,
+			IP:         ip,
+			Ports:      svc.Ports,
+			Ingress:    svc.Ingress,
+			AutheliaIP: authIP,
 		})
 	}
 	if len(entries) == 0 {

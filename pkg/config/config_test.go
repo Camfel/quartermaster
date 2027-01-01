@@ -236,6 +236,8 @@ func TestValidate_InvalidImage(t *testing.T) {
 		"",                  // empty
 		"image with spaces", // spaces
 		"repo:tag:extra",    // multiple colons
+		"alpine:",           // empty tag
+		"alpine@sha256:abc", // malformed digest
 	}
 	for _, img := range cases {
 		stack := &types.Stack{
@@ -264,6 +266,11 @@ func TestValidate_ValidImages(t *testing.T) {
 		"docker.io/library/alpine:latest",
 		"nginx:1.25",
 		"ghcr.io/owner/repo:v1.2.3",
+		"localhost:5000/app:tag",
+		"registry.example.com:5000/team/app",
+		"ghcr.io/owner/repo@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		"alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		"nginx:1.25@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	}
 	for _, img := range cases {
 		stack := &types.Stack{
@@ -298,6 +305,33 @@ func TestValidate_InvalidRestartPolicy(t *testing.T) {
 	err := cm.SaveStack(t.TempDir()+"/test.yaml", stack)
 	if err == nil {
 		t.Fatal("Expected error for invalid restart policy")
+	}
+}
+
+func TestValidate_IngressHostAndAlias(t *testing.T) {
+	cm := NewConfigManager()
+	newStack := func(host string, aliases []string) *types.Stack {
+		return &types.Stack{
+			Version:  "1",
+			Kind:     "Stack",
+			Metadata: types.Metadata{Name: "test"},
+			Spec: types.StackSpec{Services: []types.Service{
+				{Name: "svc", Image: "alpine", Ingress: &types.IngressConfig{Host: host, Port: 80, Aliases: aliases}},
+			}},
+		}
+	}
+
+	// Valid: bare host + bare alias (the ingress domain is appended later).
+	if err := cm.SaveStack(t.TempDir()+"/ok.yaml", newStack("media", []string{"jellyfin"})); err != nil {
+		t.Fatalf("valid ingress host/alias rejected: %v", err)
+	}
+	// Invalid host: comma/whitespace would corrupt the generated Caddyfile.
+	if err := cm.SaveStack(t.TempDir()+"/badhost.yaml", newStack("media, other", nil)); err == nil {
+		t.Fatal("expected error for invalid ingress host")
+	}
+	// Invalid alias.
+	if err := cm.SaveStack(t.TempDir()+"/badalias.yaml", newStack("media", []string{"bad alias"})); err == nil {
+		t.Fatal("expected error for invalid ingress alias")
 	}
 }
 
@@ -665,5 +699,134 @@ func TestValidate_NetworkProfile(t *testing.T) {
 		if err != nil {
 			t.Errorf("Expected no error for profile %q, got: %v", profile, err)
 		}
+	}
+}
+
+func TestValidate_ServiceNameCharset(t *testing.T) {
+	cm := NewConfigManager()
+	newStack := func(name string) *types.Stack {
+		return &types.Stack{
+			Version:  "1",
+			Kind:     "Stack",
+			Metadata: types.Metadata{Name: "test"},
+			Spec: types.StackSpec{Services: []types.Service{
+				{Name: name, Image: "alpine"},
+			}},
+		}
+	}
+
+	for _, valid := range []string{"web", "node-exporter", "my_service", "qBittorrent"} {
+		if err := cm.validate(newStack(valid)); err != nil {
+			t.Errorf("expected %q to be a valid service name, got: %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{"bad name", "<script>", "name/evil", "name.evil", "-leading", "trailing-", ""} {
+		if err := cm.validate(newStack(invalid)); err == nil {
+			t.Errorf("expected %q to be rejected as a service name", invalid)
+		}
+	}
+}
+
+func TestValidate_BindMountSourceHardening(t *testing.T) {
+	cm := NewConfigManager()
+	newStack := func(source string, mountType string) *types.Stack {
+		return &types.Stack{
+			Version:  "1",
+			Kind:     "Stack",
+			Metadata: types.Metadata{Name: "test"},
+			Spec: types.StackSpec{Services: []types.Service{
+				{
+					Name:  "svc",
+					Image: "alpine",
+					Volumes: []types.Volume{
+						{Source: source, Target: "/data", Type: mountType},
+					},
+				},
+			}},
+		}
+	}
+
+	// Dangerous host paths must be rejected even with a ".." disguise.
+	rejected := []string{
+		"/",
+		"/proc",
+		"/proc/self",
+		"/sys/class",
+		"/dev",
+		"/dev/mem",
+		"/root",
+		"/etc/quartermaster",
+		"/etc/quartermaster/secrets",
+		"/etc/shadow",
+		"/var/../etc/shadow",
+		"/run/containerd/containerd.sock",
+		"/var/run/docker.sock",
+		"relative/path",
+	}
+	for _, src := range rejected {
+		if err := cm.validate(newStack(src, "bind")); err == nil {
+			t.Errorf("expected bind source %q to be rejected", src)
+		}
+	}
+
+	// Ordinary data paths and GPU device nodes remain valid.
+	for _, src := range []string{"/srv/media", "/mnt/data/downloads", "/dev/dri", "/dev/nvidia0"} {
+		if err := cm.validate(newStack(src, "bind")); err != nil {
+			t.Errorf("expected bind source %q to be accepted, got: %v", src, err)
+		}
+	}
+}
+
+func TestMergeStacks_LaterWins(t *testing.T) {
+	cm := NewConfigManager()
+	base := &types.Stack{
+		Version:  "1",
+		Kind:     "Stack",
+		Metadata: types.Metadata{Name: "base"},
+		Spec: types.StackSpec{Services: []types.Service{
+			{Name: "shared", Image: "component:v1"},
+			{Name: "base-only", Image: "base:v1"},
+		}},
+	}
+	additional := &types.Stack{
+		Version:  "1",
+		Kind:     "Stack",
+		Metadata: types.Metadata{Name: "user"},
+		Spec: types.StackSpec{Services: []types.Service{
+			{Name: "shared", Image: "user:v2", Network: "internal"},
+			{Name: "user-only", Image: "user:v1"},
+		}},
+	}
+
+	merged := cm.MergeStacks(base, additional)
+
+	if merged.Metadata.Name != "base" {
+		t.Errorf("expected base metadata to be preserved, got %q", merged.Metadata.Name)
+	}
+	if len(merged.Spec.Services) != 3 {
+		t.Fatalf("expected 3 services, got %d", len(merged.Spec.Services))
+	}
+	byName := make(map[string]string, len(merged.Spec.Services))
+	for _, svc := range merged.Spec.Services {
+		byName[svc.Name] = svc.Image
+	}
+	if byName["shared"] != "user:v2" {
+		t.Errorf("expected the later stack to override 'shared', got %q", byName["shared"])
+	}
+	// The whole service is replaced, not just the image.
+	var shared *types.Service
+	for i := range merged.Spec.Services {
+		if merged.Spec.Services[i].Name == "shared" {
+			shared = &merged.Spec.Services[i]
+		}
+	}
+	if shared == nil || shared.Network != "internal" {
+		t.Errorf("expected the later stack's full definition, got %+v", shared)
+	}
+	if byName["base-only"] != "base:v1" {
+		t.Errorf("base-only service should be preserved, got %q", byName["base-only"])
+	}
+	if byName["user-only"] != "user:v1" {
+		t.Errorf("user-only service should be appended, got %q", byName["user-only"])
 	}
 }

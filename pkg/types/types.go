@@ -150,9 +150,10 @@ type HealthCheck struct {
 
 // IngressConfig controls HTTP/HTTPS ingress via Caddy reverse proxy.
 type IngressConfig struct {
-	Host string `yaml:"host"           json:"host"`
-	Port int    `yaml:"port"           json:"port"`
-	Auth bool   `yaml:"auth,omitempty" json:"auth,omitempty"`
+	Host    string   `yaml:"host"                 json:"host"`
+	Port    int      `yaml:"port"                 json:"port"`
+	Auth    bool     `yaml:"auth,omitempty"       json:"auth,omitempty"`
+	Aliases []string `yaml:"aliases,omitempty"    json:"aliases,omitempty"`
 }
 
 // ── ConfigMap ───────────────────────────────────────────────────────────

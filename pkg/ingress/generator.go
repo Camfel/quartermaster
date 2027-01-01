@@ -34,6 +34,18 @@ type ServiceEntry struct {
 	AutheliaIP string
 }
 
+// qualifyHost appends the domain to a bare hostname (e.g. "media" ->
+// "media.boon.blue"). Fully-qualified names are returned unchanged.
+func qualifyHost(host, domain string) string {
+	if host == "" {
+		return ""
+	}
+	if domain != "" && !strings.Contains(host, ".") {
+		return host + "." + domain
+	}
+	return host
+}
+
 func GenerateAll(services []ServiceEntry, domain string, tlsMode string) error {
 	if tlsMode == "" {
 		tlsMode = "internal"
@@ -80,11 +92,22 @@ func generateCaddyfile(services []ServiceEntry, domain string, tlsMode string) e
 				continue
 			}
 			hasIngress = true
-			host := s.Ingress.Host
-			if domain != "" && !strings.Contains(host, ".") {
-				host = host + "." + domain
+			// Dedupe host + aliases so a repeated (or self-referential) alias
+			// cannot emit a duplicate site address, which Caddy rejects as an
+			// ambiguous site definition (failing the whole config load).
+			host := qualifyHost(s.Ingress.Host, domain)
+			hosts := []string{host}
+			seen := map[string]bool{host: true}
+			for _, alias := range s.Ingress.Aliases {
+				h := qualifyHost(alias, domain)
+				if h == "" || seen[h] {
+					continue
+				}
+				seen[h] = true
+				hosts = append(hosts, h)
 			}
-			buf.WriteString(fmt.Sprintf("%s {\n", host))
+			buf.WriteString(fmt.Sprintf("%s {\n", strings.Join(hosts, ", ")))
+			buf.WriteString("\tlog {\n\t\toutput stdout\n\t\tformat json\n\t}\n")
 			if s.Ingress.Auth && authIP != "" {
 				writeAuth(&buf, s, authIP)
 			}
@@ -103,6 +126,7 @@ func generateCaddyfile(services []ServiceEntry, domain string, tlsMode string) e
 		// Internal mode: single localhost block with path-based routing.
 		buf.WriteString("localhost {\n")
 		buf.WriteString("    tls internal\n")
+		buf.WriteString("    log {\n        output stdout\n        format json\n    }\n")
 		for _, s := range services {
 			if s.Ingress == nil || s.IP == nil {
 				continue
