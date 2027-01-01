@@ -745,12 +745,16 @@ func (c *ContainerdClient) CreateContainer(ctx context.Context, svc types.Servic
 				},
 			}))
 		} else {
+			mountOpt := "rw"
+			if vol.ReadOnly {
+				mountOpt = "ro"
+			}
 			specOpts = append(specOpts, oci.WithMounts([]specs.Mount{
 				{
 					Type:        vol.Type,
 					Source:      vol.Source,
 					Destination: vol.Target,
-					Options:     []string{"bind", "rw"},
+					Options:     []string{"bind", mountOpt},
 				},
 			}))
 		}

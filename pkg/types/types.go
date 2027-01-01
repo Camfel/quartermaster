@@ -109,6 +109,7 @@ type Volume struct {
 	Source    string           `yaml:"source,omitempty"    json:"source,omitempty"`
 	Target    string           `yaml:"target"              json:"target"`
 	Type      string           `yaml:"type"                json:"type"`
+	ReadOnly  bool             `yaml:"read_only,omitempty" json:"read_only,omitempty"`
 	ConfigMap *ConfigMapSource `yaml:"configMap,omitempty" json:"configMap,omitempty"`
 }
 

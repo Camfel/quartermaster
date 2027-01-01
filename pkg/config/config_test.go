@@ -775,6 +775,16 @@ func TestValidate_BindMountSourceHardening(t *testing.T) {
 			t.Errorf("expected bind source %q to be accepted, got: %v", src, err)
 		}
 	}
+
+	// Read-only host rootfs/proc/sys are allowed for host metrics exporters,
+	// while writable mounts remain rejected.
+	for _, src := range []string{"/", "/proc", "/sys"} {
+		stack := newStack(src, "bind")
+		stack.Spec.Services[0].Volumes[0].ReadOnly = true
+		if err := cm.validate(stack); err != nil {
+			t.Errorf("expected read-only bind source %q to be accepted, got: %v", src, err)
+		}
+	}
 }
 
 func TestMergeStacks_LaterWins(t *testing.T) {
