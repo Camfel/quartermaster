@@ -234,17 +234,30 @@ var containerRuntimeSockets = map[string]bool{
 
 // validateHostMountPath rejects bind-mount sources that would break host
 // isolation.  The path is cleaned first so "/var/../etc/shadow" cannot
-// bypass the checks.
-func validateHostMountPath(p string) error {
+// bypass the checks.  Read-only mounts are permitted for the pseudo-filesystems
+// and host rootfs required by node_exporter, but never for secrets, host
+// credential/config dirs, or runtime sockets.
+func validateHostMountPath(p string, readOnly bool) error {
 	clean := filepath.Clean(p)
-	if clean == "/" {
-		return fmt.Errorf("refusing to bind-mount the host root filesystem")
-	}
 	if containerRuntimeSockets[clean] {
 		return fmt.Errorf("refusing to bind-mount container runtime socket %q", clean)
 	}
 	if sensitiveHostFiles[clean] {
 		return fmt.Errorf("refusing to bind-mount sensitive host path %q", clean)
+	}
+	if clean == "/" {
+		if readOnly {
+			return nil
+		}
+		return fmt.Errorf("refusing to bind-mount the host root filesystem read-write")
+	}
+	for _, sensitive := range []string{"/proc", "/sys"} {
+		if clean == sensitive || strings.HasPrefix(clean, sensitive+"/") {
+			if readOnly {
+				return nil
+			}
+			return fmt.Errorf("refusing to bind-mount sensitive host path %q read-write", clean)
+		}
 	}
 	for _, sensitive := range sensitiveHostDirs {
 		if clean == sensitive || strings.HasPrefix(clean, sensitive+"/") {
@@ -352,7 +365,7 @@ func (cm *ConfigManager) validate(stack *types.Stack) error {
 				if !filepath.IsAbs(vol.Source) {
 					return fmt.Errorf("service %q: volume source %q must be an absolute path", svc.Name, vol.Source)
 				}
-				if err := validateHostMountPath(vol.Source); err != nil {
+				if err := validateHostMountPath(vol.Source, vol.ReadOnly); err != nil {
 					return fmt.Errorf("service %q: %w", svc.Name, err)
 				}
 			}
