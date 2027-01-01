@@ -9,9 +9,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"time"
 
 	"quartermaster/pkg/config"
@@ -73,6 +75,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, configPath string) error {
 func (r *Reconciler) ReconcileStack(ctx context.Context, stack *types.Stack) error {
 	log.Println("Starting reconciliation pass...")
 
+	var errs []error
+
 	// 1. Fetch Actual State
 	actualContainers, err := r.containerClient.ListContainers(ctx)
 	if err != nil {
@@ -114,6 +118,7 @@ func (r *Reconciler) ReconcileStack(ctx context.Context, stack *types.Stack) err
 			log.Printf("Service %s has a dead task (pid=%d). Recreating...", svc.Name, actual.PID)
 			if err := r.runDeleteFlow(ctx, actual.ID, svc.Name); err != nil {
 				log.Printf("Error cleaning up dead container %s: %v", svc.Name, err)
+				errs = append(errs, fmt.Errorf("cleanup dead %s: %w", svc.Name, err))
 			}
 			exists = false
 		}
@@ -131,6 +136,7 @@ func (r *Reconciler) ReconcileStack(ctx context.Context, stack *types.Stack) err
 			log.Printf("Service %s is missing. Creating...", svc.Name)
 			if _, err := r.runCreateFlow(ctx, svc, runningBridgeIPs, desiredMap); err != nil {
 				log.Printf("Error creating service %s: %v", svc.Name, err)
+				errs = append(errs, fmt.Errorf("create %s: %w", svc.Name, err))
 				continue
 			}
 			profile := network.NormaliseProfile(svc.Network)
@@ -141,7 +147,7 @@ func (r *Reconciler) ReconcileStack(ctx context.Context, stack *types.Stack) err
 				}
 			}
 		} else {
-			needsUpdate := actual.ConfigHash != "" && svc.ConfigHash != "" && actual.ConfigHash != svc.ConfigHash
+			needsUpdate := actual.ConfigHash != svc.ConfigHash
 
 			// Step 4: if the VPN gateway IP changed, live-update routes and DNS
 			// instead of recreating containers.  The fwmark routing (Step 3)
@@ -159,6 +165,15 @@ func (r *Reconciler) ReconcileStack(ctx context.Context, stack *types.Stack) err
 						log.Printf("Warning: failed to update gateway route for %s: %v", gwName, err)
 					}
 
+					// Refresh this container's netns policy route (table 100)
+					// so its egress points at the live gateway — the host-side
+					// fwmark route alone leaves the per-netns default pointing
+					// at the dead gateway (EHOSTUNREACH).
+					short := network.ShortName(svc.Name)
+					if err := r.netMgr.UpdateVPNRoute("qm-"+short, newIP.String(), "veth-c-"+short); err != nil {
+						log.Printf("Warning: failed to update VPN route for %s: %v", svc.Name, err)
+					}
+
 					// Re-apply the gateway's FORWARD + MASQUERADE rules (handled
 					// async by ConfigureVPNGateway — already triggered on gateway restart)
 
@@ -171,6 +186,7 @@ func (r *Reconciler) ReconcileStack(ctx context.Context, stack *types.Stack) err
 					svc.Name, shortHash(actual.ConfigHash), shortHash(svc.ConfigHash))
 				if err := r.runUpdateFlow(ctx, actual.ID, svc); err != nil {
 					log.Printf("Error updating service %s: %v", svc.Name, err)
+					errs = append(errs, fmt.Errorf("update %s: %w", svc.Name, err))
 				}
 			} else {
 				log.Printf("Service %s is already running (no changes detected).", svc.Name)
@@ -192,6 +208,7 @@ func (r *Reconciler) ReconcileStack(ctx context.Context, stack *types.Stack) err
 			log.Printf("Service %s is no longer in manifest. Removing...", name)
 			if err := r.runDeleteFlow(ctx, actual.ID, name); err != nil {
 				log.Printf("Error removing service %s: %v", name, err)
+				errs = append(errs, fmt.Errorf("remove %s: %w", name, err))
 				continue
 			}
 		}
@@ -202,6 +219,9 @@ func (r *Reconciler) ReconcileStack(ctx context.Context, stack *types.Stack) err
 	// Regenerate ingress config after updates so IPs reflect current state.
 	r.regenerateIngress(desiredMap)
 
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
 	return nil
 }
 
@@ -219,7 +239,7 @@ func (r *Reconciler) runCreateFlow(ctx context.Context, svc types.Service, runni
 	}
 
 	// 1. Pull Image
-	fullImage, err := r.containerClient.PullImage(ctx, svc.Image)
+	fullImage, err := r.containerClient.PullImage(ctx, svc.Image, svc.RegistryAuth)
 	if err != nil {
 		return "", fmt.Errorf("pull failed: %w", err)
 	}
@@ -270,13 +290,146 @@ func (r *Reconciler) runDeleteFlow(ctx context.Context, containerID, name string
 }
 
 // runUpdateFlow stops and deletes the old container, then creates a new one.
+// When svc.RollingUpdate is true the new container is created and health-checked
+// first, avoiding downtime.
 func (r *Reconciler) runUpdateFlow(ctx context.Context, oldContainerID string, svc types.Service) error {
+	if svc.RollingUpdate {
+		return r.runRollingUpdateFlow(ctx, oldContainerID, svc)
+	}
+
 	log.Printf("Updating service %s: removing old container %s", svc.Name, oldContainerID)
 
 	if err := r.runDeleteFlow(ctx, oldContainerID, svc.Name); err != nil {
 		return fmt.Errorf("failed to delete old container: %w", err)
 	}
 
+	_, err := r.runCreateFlow(ctx, svc, nil, nil)
+	return err
+}
+
+// runRollingUpdateFlow creates a new container, waits for it to become healthy,
+// then gracefully stops and deletes the old container — zero-downtime deploys.
+func (r *Reconciler) runRollingUpdateFlow(ctx context.Context, oldContainerID string, svc types.Service) error {
+	log.Printf("Rolling update for %s: creating replacement before stopping old container %s",
+		svc.Name, oldContainerID)
+
+	// ── 1. Create and start the replacement ──────────────────────────
+	newID, err := r.runCreateFlow(ctx, svc, nil, nil)
+	if err != nil {
+		return fmt.Errorf("rolling update: failed to create replacement for %s: %w", svc.Name, err)
+	}
+	log.Printf("Rolling update: replacement %s (%s) created — waiting for health check", svc.Name, newID)
+
+	// ── 2. Wait for new container to pass health check ────────────────
+	healthy := r.waitForHealthy(ctx, newID, svc)
+	if !healthy {
+		log.Printf("Rolling update for %s: replacement did not pass health check — cleaning up", svc.Name)
+		if delErr := r.containerClient.DeleteContainer(ctx, newID); delErr != nil {
+			log.Printf("Warning: cleanup of failed replacement %s failed: %v", newID, delErr)
+		}
+		// Detach any network resources allocated for the failed container.
+		if r.netMgr != nil {
+			r.netMgr.Detach(svc.Name, string(network.NormaliseProfile(svc.Network)))
+		}
+		return fmt.Errorf("rolling update: replacement container %s did not become healthy — keeping old container", svc.Name)
+	}
+
+	// ── 3. Graceful shutdown of old container ─────────────────────────
+	log.Printf("Rolling update: replacement %s is healthy — stopping old container %s", svc.Name, oldContainerID)
+	if err := r.containerClient.StopContainer(ctx, oldContainerID); err != nil {
+		log.Printf("Warning: stop of old container %s failed: %v", oldContainerID, err)
+	}
+
+	// ── 4. Clean up old container and its network resources ───────────
+	if err := r.runDeleteFlow(ctx, oldContainerID, svc.Name); err != nil {
+		log.Printf("Warning: delete of old container %s failed: %v (replacement is running)", oldContainerID, err)
+	}
+
+	log.Printf("Rolling update for %s complete: %s replaces %s", svc.Name, newID, oldContainerID)
+	return nil
+}
+
+// waitForHealthy polls the container until its health check passes or a
+// timeout is reached.  Returns true if healthy, false on timeout or error.
+func (r *Reconciler) waitForHealthy(ctx context.Context, containerID string, svc types.Service) bool {
+	if svc.HealthCheck == nil {
+		// No health check configured — give the container a startup grace
+		// period (3s) then assume it's healthy.
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(3 * time.Second):
+		}
+		return true
+	}
+
+	// Parse the configured interval.
+	checkInterval, err := time.ParseDuration(svc.HealthCheck.Interval)
+	if err != nil || checkInterval <= 0 {
+		checkInterval = 5 * time.Second
+	}
+
+	// Resolve the bridge IP of the new container.
+	var bridgeIP string
+	if r.netMgr != nil {
+		if ip := r.netMgr.LookupIP(svc.Name); ip != nil {
+			bridgeIP = ip.String()
+		}
+	}
+
+	// Give the container time to start; first check after the interval.
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(2 * time.Second):
+	}
+
+	maxWait := 60 * time.Second
+	deadline := time.After(maxWait)
+
+	for {
+		// Quick check: is the container's task still running?
+		pid, pidErr := r.containerClient.GetContainerPID(ctx, containerID)
+		if pidErr != nil || pid == 0 {
+			log.Printf("Rolling update health check for %s: container is not running", svc.Name)
+			return false
+		}
+
+		// Perform the actual health probe.
+		result := probeHealth(svc, bridgeIP)
+		if result {
+			return true
+		}
+
+		select {
+		case <-ctx.Done():
+			return false
+		case <-deadline:
+			log.Printf("Rolling update health check for %s: timed out after %v", svc.Name, maxWait)
+			return false
+		case <-time.After(checkInterval):
+			// continue polling
+		}
+	}
+}
+
+// RestartService stops and redeploys a single service, pulling the latest
+// image.  If the service has RollingUpdate enabled the replacement is created
+// before the old container is stopped.
+func (r *Reconciler) RestartService(ctx context.Context, svc types.Service, oldContainerID string) error {
+	// RestartService is called with a service loaded from the manifest, where
+	// ConfigHash is not set (it is `yaml:"-"`). Recompute it so the recreated
+	// container carries a real config-hash label; otherwise future manifest
+	// changes for this service would never be detected as an update.
+	svc.ConfigHash = serviceConfigHash(&svc)
+	if svc.RollingUpdate {
+		return r.runRollingUpdateFlow(ctx, oldContainerID, svc)
+	}
+
+	log.Printf("Restarting service %s (stop-delete-recreate)", svc.Name)
+	if err := r.runDeleteFlow(ctx, oldContainerID, svc.Name); err != nil {
+		return fmt.Errorf("restart %s: delete old container: %w", svc.Name, err)
+	}
 	_, err := r.runCreateFlow(ctx, svc, nil, nil)
 	return err
 }
@@ -294,16 +447,20 @@ func shortHash(h string) string {
 // serviceConfigHash computes a SHA256 hash of the service's mutable configuration fields.
 func serviceConfigHash(svc *types.Service) string {
 	payload := struct {
-		Image         string
-		Env           []types.EnvVar
-		Ports         []types.Port
-		Volumes       []types.Volume
-		User          string
-		Network       string
-		Command       []string
-		RestartPolicy string
-		GPU           string
-		Ingress       string
+		Image          string
+		Env            []types.EnvVar
+		Ports          []types.Port
+		Volumes        []types.Volume
+		User           string
+		Network        string
+		Command        []string
+		RestartPolicy  string
+		GPU            string
+		DependsOn      []string
+		Secrets        []types.SecretRef
+		Ingress        string
+		IngressAuth    bool
+		IngressAliases []string
 	}{
 		Image:         svc.Image,
 		Env:           svc.Env,
@@ -313,12 +470,16 @@ func serviceConfigHash(svc *types.Service) string {
 		Network:       svc.Network,
 		Command:       svc.Command,
 		RestartPolicy: svc.RestartPolicy,
+		DependsOn:     svc.DependsOn,
+		Secrets:       svc.Secrets,
 	}
 	if svc.Resources != nil && svc.Resources.GPU != nil {
 		payload.GPU = svc.Resources.GPU.Type
 	}
 	if svc.Ingress != nil {
 		payload.Ingress = fmt.Sprintf("%s:%d", svc.Ingress.Host, svc.Ingress.Port)
+		payload.IngressAuth = svc.Ingress.Auth
+		payload.IngressAliases = svc.Ingress.Aliases
 	}
 
 	data, _ := json.Marshal(payload)
@@ -360,6 +521,16 @@ func (r *Reconciler) regenerateIngress(desiredMap map[string]types.Service) {
 		return
 	}
 
+	// Resolve Authelia's bridge IP once so protected sites get forward_auth
+	// and the auth.<domain> site block is emitted even though Authelia has
+	// no ingress of its own.
+	authIP := ""
+	if r.netMgr != nil {
+		if ip := r.netMgr.LookupIP("authelia"); ip != nil {
+			authIP = ip.String()
+		}
+	}
+
 	var entries []ingress.ServiceEntry
 	for _, svc := range desiredMap {
 		if svc.Ingress == nil {
@@ -382,10 +553,11 @@ func (r *Reconciler) regenerateIngress(desiredMap map[string]types.Service) {
 			continue // no routeable address
 		}
 		entries = append(entries, ingress.ServiceEntry{
-			Name:    svc.Name,
-			IP:      ip,
-			Ports:   svc.Ports,
-			Ingress: svc.Ingress,
+			Name:       svc.Name,
+			IP:         ip,
+			Ports:      svc.Ports,
+			Ingress:    svc.Ingress,
+			AutheliaIP: authIP,
 		})
 	}
 	if len(entries) == 0 {
@@ -398,6 +570,54 @@ func (r *Reconciler) regenerateIngress(desiredMap map[string]types.Service) {
 	}
 	if err := ingress.ReloadCaddy(); err != nil {
 		log.Printf("Warning: caddy reload failed: %v", err)
+	}
+}
+
+// probeHealth performs a lightweight inline health check against a container.
+// Returns true if the probe succeeds, false otherwise.
+func probeHealth(svc types.Service, bridgeIP string) bool {
+	if svc.HealthCheck == nil {
+		return true
+	}
+
+	hc := svc.HealthCheck
+	port := hc.Port
+	if port == 0 && len(svc.Ports) > 0 {
+		// Use the first container port if no explicit health-check port.
+		port = svc.Ports[0].Container
+	}
+	if port == 0 {
+		return true // nothing to probe
+	}
+
+	addr := bridgeIP
+	if addr == "" {
+		addr = "127.0.0.1"
+	}
+	target := net.JoinHostPort(addr, fmt.Sprintf("%d", port))
+
+	switch {
+	case hc.Type == "http" || hc.Type == "https":
+		scheme := "http"
+		if hc.Type == "https" {
+			scheme = "https"
+		}
+		url := fmt.Sprintf("%s://%s%s", scheme, target, hc.Path)
+		client := &http.Client{Timeout: 3 * time.Second}
+		resp, err := client.Get(url)
+		if err != nil {
+			return false
+		}
+		resp.Body.Close()
+		return resp.StatusCode >= 200 && resp.StatusCode < 400
+	default:
+		// TCP connect probe.
+		conn, err := net.DialTimeout("tcp", target, 3*time.Second)
+		if err != nil {
+			return false
+		}
+		conn.Close()
+		return true
 	}
 }
 

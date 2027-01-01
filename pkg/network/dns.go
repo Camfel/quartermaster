@@ -28,17 +28,19 @@ const resolvConfPath = "/var/lib/quartermaster/resolv.conf"
 type DNSForwarder struct {
 	mu        sync.RWMutex
 	server    *dns.Server
-	ipMap     map[string]net.IP // service name → bridge IP (owned by BridgeManager)
-	gluetunIP net.IP            // current VPN gateway IP, updated live
-	hostDNS   []string          // upstream DNS servers from /etc/resolv.conf
+	lookup    func(string) net.IP // service name → bridge IP (thread-safe lookup)
+	gluetunIP net.IP              // current VPN gateway IP, updated live
+	hostDNS   []string            // upstream DNS servers from /etc/resolv.conf
 }
 
-// NewDNSForwarder creates a DNS forwarder that reads host DNS servers
-// from /etc/resolv.conf and uses the provided IP map for container
-// hostname resolution.
-func NewDNSForwarder(ipMap map[string]net.IP) *DNSForwarder {
+// NewDNSForwarder creates a DNS forwarder that reads host DNS servers from
+// /etc/resolv.conf and resolves container hostnames via the provided lookup
+// function. The lookup MUST be safe for concurrent use and take its own lock:
+// it is called from the DNS handler goroutine while Attach/Detach mutate the
+// bridge IP map elsewhere.
+func NewDNSForwarder(lookup func(string) net.IP) *DNSForwarder {
 	return &DNSForwarder{
-		ipMap:   ipMap,
+		lookup:  lookup,
 		hostDNS: parseHostDNS(),
 	}
 }
@@ -113,23 +115,24 @@ func (f *DNSForwarder) handleDNS(w dns.ResponseWriter, r *dns.Msg) {
 	name := strings.TrimSuffix(strings.ToLower(q.Name), ".")
 
 	// ── Rule 1: container hostname → bridge IP ──────────────────
-	f.mu.RLock()
-	if ip, ok := f.ipMap[name]; ok {
-		f.mu.RUnlock()
-		rr := &dns.A{
-			Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
-			A:   ip,
+	// The lookup takes the BridgeManager lock itself, so the IP map is never
+	// accessed concurrently by the DNS handler and Attach/Detach.
+	if f.lookup != nil {
+		if ip := f.lookup(name); ip != nil {
+			rr := &dns.A{
+				Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+				A:   ip,
+			}
+			m.Answer = append(m.Answer, rr)
+			w.WriteMsg(m)
+			return
 		}
-		m.Answer = append(m.Answer, rr)
-		w.WriteMsg(m)
-		return
 	}
 
 	// ── Rule 1b: short hostname → bridge gateway (host) ─────────
 	//    Services on host networking (sonarr, radarr, jellyfin, etc.)
 	//    don't have bridge IPs but are reachable via the bridge GW.
 	if !strings.Contains(name, ".") {
-		f.mu.RUnlock()
 		rr := &dns.A{
 			Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
 			A:   net.ParseIP(bridgeGW),
@@ -139,6 +142,7 @@ func (f *DNSForwarder) handleDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
+	f.mu.RLock()
 	gwIP := f.gluetunIP
 	f.mu.RUnlock()
 

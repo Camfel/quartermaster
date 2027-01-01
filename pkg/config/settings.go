@@ -379,8 +379,10 @@ func (s *Settings) Validate() error {
 	if s.Namespace == "" {
 		return fmt.Errorf("namespace is required")
 	}
-	if _, err := time.ParseDuration(s.SyncInterval); err != nil {
+	if d, err := time.ParseDuration(s.SyncInterval); err != nil {
 		return fmt.Errorf("sync_interval: %w", err)
+	} else if d <= 0 {
+		return fmt.Errorf("sync_interval must be positive, got %q", s.SyncInterval)
 	}
 	if _, err := time.ParseDuration(s.HealthCheckInterval); err != nil {
 		return fmt.Errorf("health_check_interval: %w", err)

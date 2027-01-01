@@ -54,6 +54,9 @@ func main() {
 			syncInterval = d
 		}
 	}
+	if syncInterval <= 0 {
+		log.Fatalf("Invalid sync interval %v: must be positive", syncInterval)
+	}
 
 	// ── 2. Initialise components ─────────────────────────────────────
 	cm := config.NewConfigManager()
@@ -75,7 +78,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to initialize bridge manager: %v", err)
 	}
-	cc.WithSecrets(secretMgr).WithNetManager(netMgr).WithHardwareDetector(hardware.NewDetector()).WithLogDir("/var/log/quartermaster")
+	cc.WithSecrets(secretMgr).WithNetManager(netMgr).WithHardwareDetector(hardware.NewDetector()).WithLogDir("/var/log/quartermaster").WithConfigManager(cm)
 
 	// Set up the qm0 bridge for non-host-networked containers.
 	if err := netMgr.Setup(); err != nil {
